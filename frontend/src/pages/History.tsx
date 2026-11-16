@@ -31,6 +31,8 @@ export default function History() {
   const [error, setError] = useState("");
 
   useEffect(() => {
+    setData(null);
+    setError("");
     if (!device) return;
     api<{ total: number; data: Sesi[] }>(
       `/api/devices/${device.id}/sessions?limit=${LIMIT}&page=${page}${filter ? `&status=${filter}` : ""}`,
@@ -39,8 +41,16 @@ export default function History() {
         setData(d);
         setError("");
       })
-      .catch((e) => setError(e.message));
-  }, [device, page, filter]);
+      .catch((e) => {
+        if (e?.status === 404 || e?.message?.includes("404")) {
+          setError(
+            "Layanan riwayat sesi belum tersedia pada backend untuk perangkat ini.",
+          );
+        } else {
+          setError(e instanceof Error ? e.message : "Gagal memuat riwayat sesi.");
+        }
+      });
+  }, [device?.id, page, filter]);
 
   if (devices && !device)
     return <PageHead title="Riwayat sesi" sub="Belum ada alat di akunmu." />;
@@ -73,9 +83,15 @@ export default function History() {
             onClick={() =>
               device &&
               downloadCsv(
-                `/api/devices/${device.id}/sessions.csv`,
+                `/api/devices/${device.id}/sessions.csv${filter ? `?status=${filter}` : ""}`,
                 "riwayat-sesi.csv",
-              ).catch((e) => setError(e.message))
+              ).catch((e) => {
+                if (e?.status === 404 || e?.message?.includes("404")) {
+                  setError("Fitur ekspor CSV riwayat belum tersedia pada backend.");
+                } else {
+                  setError(e instanceof Error ? e.message : "Gagal mengunduh CSV.");
+                }
+              })
             }
           >
             Ekspor CSV
@@ -121,7 +137,44 @@ export default function History() {
           )}
         </ul>
         <div className="hidden overflow-x-auto sm:block">
-          <table className="w-full min-w-[640px] border-collapse text-left"></table>
+          <table className="w-full min-w-[640px] border-collapse text-left text-sm">
+            <thead>
+              <tr className="border-b border-ash text-[13px] font-medium text-cloud">
+                <th className="pb-3 pr-4 font-medium">Mulai</th>
+                <th className="pb-3 px-4 font-medium">Mode</th>
+                <th className="pb-3 px-4 font-medium">Durasi</th>
+                <th className="pb-3 px-4 font-medium">Kelembapan</th>
+                <th className="pb-3 pl-4 font-medium">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data?.data.map((s) => (
+                <tr
+                  key={s.id}
+                  className="border-b border-ash/50 text-white last:border-b-0 hover:bg-graphite/30 transition-colors"
+                >
+                  <td className="py-3.5 pr-4 text-white">
+                    {tanggalJam(s.mulai)}
+                  </td>
+                  <td className="py-3.5 px-4 font-mono text-cloud">
+                    <span className="inline-block rounded-full bg-graphite px-2 py-0.5 text-xs font-medium text-white shadow-hair">
+                      {s.suhu_target} °C
+                    </span>
+                  </td>
+                  <td className="py-3.5 px-4 font-mono text-cloud">
+                    {durasi(s.durasi_detik)}
+                  </td>
+                  <td className="py-3.5 px-4 text-cloud">
+                    {s.kelembapan_awal != null ? `${angka(s.kelembapan_awal, 0)}%` : "–"} →{" "}
+                    {s.status_akhir === "berjalan" ? "–" : `${angka(s.kelembapan_akhir, 0)}%`}
+                  </td>
+                  <td className="py-3.5 pl-4">
+                    <Status s={s} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
 
           {data && data.data.length === 0 && (
             <p className="py-10 text-center text-sm text-smoke">

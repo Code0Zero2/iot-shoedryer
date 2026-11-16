@@ -5,7 +5,7 @@ export interface Live {
   id: string; online: boolean; lastSeen: number | null;
   suhu: number | null; kelembapan: number | null; suhuPemanas: number | null;
   switchMode: number | null; desiredMode: number | null;
-  sesi: { id: number; mulai: string | number; suhuTarget: number; kelembapanAwal: number | null } | null;
+  sesi: { id: string | number; mulai: string | number; suhuTarget: number; kelembapanAwal: number | null } | null;
   aktuator: Actuators; uvManualOff: boolean; batasKering: number;
 }
 export interface Ev { waktu: number; jenis: string; teks: string }

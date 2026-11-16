@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+secrets.h
+firmware/**/secrets.h
 
 # Node.js
 node_modules/

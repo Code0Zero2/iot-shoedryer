@@ -1,0 +1,473 @@
+/*
+  Kotak Pengering Sepatu IoT (ESP32 + Blynk)
+  ------------------------------------------
+  Status   : IDLE, DRYING, DONE, ERROR_SENSOR, OVERHEAT
+  Tombol   : BTN1 = 45 C, BTN2 = 50 C, BTN3 = stop/reset
+  Blynk    : V0 suhu DS18B20 | V1 RH DHT11 | V2 start 45C | V3 start 50C
+             V4 stop/reset   | V5 kering (1/0) | V6 UV-C | V7 status (teks)
+             V8 suhu DHT11
+  Event Blynk yang harus dibuat di template: "sepatu_kering"
+
+  Library (Library Manager):
+    - Blynk (Volodymyr Shymanskyy)
+    - DHT sensor library (Adafruit) + Adafruit Unified Sensor
+    - OneWire
+    - DallasTemperature
+  Board: ESP32 Dev Module
+*/
+
+// ====== ISI DATA BLYNK & WIFI ======
+#define BLYNK_TEMPLATE_ID   "TMPLxxxxxxx"
+#define BLYNK_TEMPLATE_NAME "Pengering Sepatu"
+#define BLYNK_AUTH_TOKEN    "ISI_TOKEN_ANDA"
+const char* WIFI_SSID = "NAMA_WIFI";
+const char* WIFI_PASS = "PASSWORD_WIFI";
+// ===================================
+
+#define BLYNK_PRINT Serial
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <DHT.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// ---------- Pin ----------
+const int PIN_DHT     = 4;
+const int PIN_DS18B20 = 5;
+const int PIN_HEATER  = 26;  // relay/SSR kawat nikrom
+const int PIN_FAN     = 27;  // relay kipas
+const int PIN_UV      = 25;  // relay lampu UV-C
+const int PIN_LED     = 13;  // LED merah
+const int PIN_BUZZER  = 14;
+const int PIN_BTN45   = 32;  // ke GND saat ditekan (INPUT_PULLUP)
+const int PIN_BTN50   = 33;
+const int PIN_BTNRST  = 18;
+
+// Polaritas modul relay:
+//   true  = aktif HIGH (HIGH -> relay ON)
+//   false = aktif LOW  (LOW -> relay ON). Dikendalikan open-drain: ON = OUTPUT LOW,
+//           OFF = INPUT (floating). Ini perlu karena modul aktif LOW 5 V sering
+//           tidak bisa dimatikan oleh sinyal HIGH 3,3 V ESP32.
+const bool RELAY_ACTIVE_HIGH = false;
+
+void relayWrite(int pin, bool on) {
+  if (RELAY_ACTIVE_HIGH) {
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, on ? HIGH : LOW);
+  } else {
+    if (on) {
+      pinMode(pin, OUTPUT);
+      digitalWrite(pin, LOW);
+    } else {
+      pinMode(pin, INPUT);
+    }
+  }
+}
+
+// ---------- Parameter ----------
+const float HYST_ON_OFFSET     = 2.0;   // heater ON saat suhu <= target - 2
+const float OVERHEAT_OFFSET    = 3.0;   // OVERHEAT saat suhu >= target + 3
+const float RH_DRY             = 45.0;  // kering bila RH <= 45%
+const unsigned long DRY_HOLD_MS    = 3UL * 60UL * 1000UL;   // 3 menit
+const unsigned long COOLDOWN_MS    = 60UL * 1000UL;         // kipas 1 menit
+const unsigned long SESSION_MAX_MS = 3UL * 60UL * 60UL * 1000UL; // 3 jam
+const unsigned long UV_MAX_MS      = 30UL * 60UL * 1000UL;  // 30 menit
+const unsigned long SENSOR_MS      = 2000;  // interval baca sensor
+const unsigned long TELEMETRY_MS   = 5000;
+const int SENSOR_FAIL_MAX = 5;
+
+// ---------- Objek ----------
+DHT dht(PIN_DHT, DHT11);
+OneWire oneWire(PIN_DS18B20);
+DallasTemperature ds(&oneWire);
+
+// ---------- State ----------
+enum State { IDLE, DRYING, DONE, ERROR_SENSOR, OVERHEAT };
+State state = IDLE;
+const char* STATE_NAME[] = {"IDLE", "DRYING", "DONE", "ERROR_SENSOR", "OVERHEAT"};
+
+float targetC = 0;
+float tempC = NAN;     // DS18B20 (suhu pemanas / kontrol)
+float tempDht = NAN;   // DHT11
+float rh = NAN;
+int dsFail = 0, dhtFail = 0;
+
+bool heaterOn = false, fanOn = false, uvOn = false;
+bool doneFlag = false;
+bool dryTimerActive = false;
+unsigned long dryStart = 0, sessionStart = 0;
+unsigned long fanOffAt = 0, uvStart = 0;
+
+unsigned long lastSensor = 0, lastTelemetry = 0, lastNetTry = 0;
+
+// ---------- Buzzer non-blocking ----------
+int beepsLeft = 0;
+bool buzOn = false;
+unsigned long buzT = 0;
+
+void startBeeps(int n) {
+  beepsLeft = n;
+  buzOn = false;
+  buzT = millis() - 1000;
+}
+
+void updateBuzzer() {
+  if (!buzOn && beepsLeft <= 0) return;
+  if (buzOn) {
+    if (millis() - buzT >= 200) {
+      buzOn = false;
+      digitalWrite(PIN_BUZZER, LOW);
+      buzT = millis();
+      beepsLeft--;
+    }
+  } else if (millis() - buzT >= 200) {
+    buzOn = true;
+    digitalWrite(PIN_BUZZER, HIGH);
+    buzT = millis();
+  }
+}
+
+// ---------- Output ----------
+void applyOutputs() {
+  bool h = heaterOn && fanOn && (state == DRYING);  // heater tidak pernah ON tanpa kipas
+  relayWrite(PIN_HEATER, h);
+  relayWrite(PIN_FAN, fanOn);
+  relayWrite(PIN_UV, uvOn);
+}
+
+void updateLed() {
+  static unsigned long t = 0;
+  static bool lv = false;
+  unsigned long period = 0;
+  switch (state) {
+    case IDLE:   digitalWrite(PIN_LED, LOW);  return;
+    case DRYING: digitalWrite(PIN_LED, HIGH); return;
+    case DONE:   period = 800; break;
+    default:     period = 150; break;  // error / overheat
+  }
+  if (millis() - t >= period) {
+    t = millis();
+    lv = !lv;
+    digitalWrite(PIN_LED, lv);
+  }
+}
+
+void blynkWriteSafe(int pin, int v) { if (Blynk.connected()) Blynk.virtualWrite(pin, v); }
+
+// ---------- UV-C ----------
+void setUV(bool on) {
+  if (on && (state == ERROR_SENSOR || state == OVERHEAT)) {
+    on = false;  // UV-C dilarang saat error
+  }
+  uvOn = on;
+  if (on) uvStart = millis();
+  applyOutputs();
+  blynkWriteSafe(6, uvOn ? 1 : 0);
+}
+
+// ---------- Transisi state ----------
+void goIdle() {
+  state = IDLE;
+  heaterOn = false;
+  fanOn = false;
+  fanOffAt = 0;
+  doneFlag = false;
+  dryTimerActive = false;
+  applyOutputs();
+  blynkWriteSafe(5, 0);
+  Serial.println(F("-> IDLE"));
+}
+
+void startDrying(float target) {
+  if (state == ERROR_SENSOR || state == OVERHEAT) {
+    startBeeps(1);  // harus reset dulu
+    return;
+  }
+  targetC = target;
+  state = DRYING;
+  doneFlag = false;
+  blynkWriteSafe(5, 0);
+  dryTimerActive = false;
+  sessionStart = millis();
+  fanOn = true;
+  fanOffAt = 0;
+  heaterOn = (!isnan(tempC) && tempC < targetC);
+  applyOutputs();
+  startBeeps(1);
+  Serial.printf("-> DRYING, target %.0f C\n", targetC);
+}
+
+void finishSession(bool dry) {
+  state = DONE;
+  heaterOn = false;
+  fanOn = true;                      // kipas tetap menyala 1 menit
+  fanOffAt = millis() + COOLDOWN_MS;
+  applyOutputs();
+  if (dry) {
+    doneFlag = true;
+    startBeeps(3);
+    blynkWriteSafe(5, 1);
+    if (Blynk.connected()) Blynk.logEvent("sepatu_kering", "Sepatu sudah kering!");
+    Serial.println(F("-> DONE (kering)"));
+  } else {
+    startBeeps(5);
+    if (Blynk.connected()) Blynk.logEvent("sepatu_kering", "Sesi 3 jam habis, pemanas dimatikan.");
+    Serial.println(F("-> DONE (batas waktu 3 jam)"));
+  }
+}
+
+// Parameter bertipe int (bukan State) agar prototipe otomatis Arduino IDE tidak error
+void enterFault(int s) {
+  state = (State)s;
+  heaterOn = false;
+  fanOn = true;                      // pendinginan
+  fanOffAt = millis() + COOLDOWN_MS;
+  uvOn = false;
+  applyOutputs();
+  startBeeps(5);
+  blynkWriteSafe(6, 0);
+  Serial.printf("-> %s\n", STATE_NAME[s]);
+}
+
+void resetAll() {
+  dsFail = 0;
+  dhtFail = 0;
+  setUV(false);
+  goIdle();
+  startBeeps(1);
+}
+
+// ---------- Serial Monitor ----------
+void printStatus(bool dsOk, bool dhtOk) {
+  Serial.println(F("=============================="));
+  Serial.printf("Status  : %s", STATE_NAME[state]);
+  if (state == DRYING) Serial.printf(" (target %.0f C)", targetC);
+  Serial.println();
+  Serial.printf("DS18B20 : %.1f C | %s (gagal %d/%d)\n", tempC, dsOk ? "OK" : "GAGAL", dsFail, SENSOR_FAIL_MAX);
+  Serial.printf("DHT11   : %.1f C | RH %.0f %% | %s (gagal %d/%d)\n", tempDht, rh, dhtOk ? "OK" : "GAGAL", dhtFail, SENSOR_FAIL_MAX);
+  Serial.printf("Pemanas : %s | Kipas : %s | UV-C : %s\n",
+                (heaterOn && fanOn && state == DRYING) ? "ON" : "OFF",
+                fanOn ? "ON" : "OFF",
+                uvOn ? "ON" : "OFF");
+  if (state == DRYING) {
+    Serial.printf("Sesi    : %lu menit berjalan (maks %lu)\n",
+                  (millis() - sessionStart) / 60000UL, SESSION_MAX_MS / 60000UL);
+    if (dryTimerActive)
+      Serial.printf("Kering  : RH <= %.0f %% sudah %lu / %lu detik\n",
+                    RH_DRY, (millis() - dryStart) / 1000UL, DRY_HOLD_MS / 1000UL);
+    else
+      Serial.printf("Kering  : menunggu RH <= %.0f %%\n", RH_DRY);
+  }
+  if (uvOn)
+    Serial.printf("UV-C    : sisa %lu menit\n", (UV_MAX_MS - (millis() - uvStart)) / 60000UL);
+  Serial.printf("WiFi    : %s | Blynk : %s\n",
+                WiFi.status() == WL_CONNECTED ? "terhubung" : "putus",
+                Blynk.connected() ? "terhubung" : "offline");
+}
+
+void printHelp() {
+  Serial.println(F("--- Perintah Serial Monitor ---"));
+  Serial.println(F("1 = mulai 45 C | 2 = mulai 50 C | r = stop/reset"));
+  Serial.println(F("u = UV-C on/off | s = tampilkan status | ? = bantuan"));
+  Serial.println(F("(set Serial Monitor ke 115200 baud, kirim tanpa newline/dengan newline bebas)"));
+}
+
+void handleSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '1') { Serial.println(F("[CMD] mulai 45 C")); startDrying(45); }
+    else if (c == '2') { Serial.println(F("[CMD] mulai 50 C")); startDrying(50); }
+    else if (c == 'r' || c == 'R') { Serial.println(F("[CMD] reset")); resetAll(); }
+    else if (c == 'u' || c == 'U') {
+      Serial.println(F("[CMD] toggle UV-C"));
+      setUV(!uvOn);
+      if (!uvOn && (state == ERROR_SENSOR || state == OVERHEAT)) Serial.println(F("UV-C ditolak: sistem dalam kondisi error"));
+    }
+    else if (c == 's' || c == 'S') { printStatus(dsFail == 0, dhtFail == 0); }
+    else if (c == '?') { printHelp(); }
+  }
+}
+
+// ---------- Sensor + logika kontrol ----------
+void sensorTick() {
+  ds.requestTemperatures();
+  float t = ds.getTempCByIndex(0);
+  float h = dht.readHumidity();
+  float td = dht.readTemperature();
+
+  bool dsOk  = (t != DEVICE_DISCONNECTED_C) && (t > -40.0) && (t < 120.0) && (t != 85.0);
+  bool dhtOk = !isnan(h) && !isnan(td);
+
+  if (dsOk)  { tempC = t; dsFail = 0; } else dsFail++;
+  if (dhtOk) { rh = h; tempDht = td; dhtFail = 0; } else dhtFail++;
+
+  printStatus(dsOk, dhtOk);
+
+  if (state != DRYING) {
+    applyOutputs();
+    return;
+  }
+
+  // Pengaman sensor
+  if (dsFail >= SENSOR_FAIL_MAX || dhtFail >= SENSOR_FAIL_MAX) {
+    enterFault(ERROR_SENSOR);
+    return;
+  }
+  if (!dsOk) return;  // tunggu pembacaan valid, heater tetap di kondisi terakhir
+
+  // Pengaman overheat
+  if (tempC >= targetC + OVERHEAT_OFFSET) {
+    enterFault(OVERHEAT);
+    return;
+  }
+
+  // Histeresis pemanas
+  if (tempC >= targetC) heaterOn = false;
+  else if (tempC <= targetC - HYST_ON_OFFSET) heaterOn = true;
+
+  // Deteksi kering: RH <= 45% selama 3 menit berturut-turut
+  if (dhtOk) {
+    if (rh <= RH_DRY) {
+      if (!dryTimerActive) { dryTimerActive = true; dryStart = millis(); }
+      else if (millis() - dryStart >= DRY_HOLD_MS) { finishSession(true); return; }
+    } else {
+      dryTimerActive = false;
+    }
+  }
+  applyOutputs();
+}
+
+// ---------- Tombol ----------
+struct Button {
+  int pin;
+  bool stable;
+  bool lastRead;
+  unsigned long t;
+};
+Button btns[3] = {
+  {PIN_BTN45, HIGH, HIGH, 0},
+  {PIN_BTN50, HIGH, HIGH, 0},
+  {PIN_BTNRST, HIGH, HIGH, 0}
+};
+
+void onButton(int i) {
+  if (i == 0) startDrying(45);
+  else if (i == 1) startDrying(50);
+  else resetAll();
+}
+
+void readButtons() {
+  for (int i = 0; i < 3; i++) {
+    bool r = digitalRead(btns[i].pin);
+    if (r != btns[i].lastRead) { btns[i].lastRead = r; btns[i].t = millis(); }
+    if (millis() - btns[i].t > 50 && r != btns[i].stable) {
+      btns[i].stable = r;
+      if (r == LOW) onButton(i);   // ditekan
+    }
+  }
+}
+
+// ---------- Blynk ----------
+BLYNK_WRITE(V2) { if (param.asInt() == 1) startDrying(45); }
+BLYNK_WRITE(V3) { if (param.asInt() == 1) startDrying(50); }
+BLYNK_WRITE(V4) { if (param.asInt() == 1) resetAll(); }
+BLYNK_WRITE(V6) { setUV(param.asInt() == 1); }
+
+BLYNK_CONNECTED() {
+  Blynk.virtualWrite(V5, doneFlag ? 1 : 0);
+  Blynk.virtualWrite(V6, uvOn ? 1 : 0);
+  Blynk.virtualWrite(V7, STATE_NAME[state]);
+}
+
+// Wi-Fi & Blynk tidak boleh memblokir kendali lokal
+void handleNetwork() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (Blynk.connected()) {
+      Blynk.run();
+    } else if (millis() - lastNetTry > 15000) {
+      lastNetTry = millis();
+      Blynk.connect(1500);  // timeout singkat
+    }
+  } else if (millis() - lastNetTry > 15000) {
+    lastNetTry = millis();
+    WiFi.disconnect();
+    WiFi.begin(WIFI_SSID, WIFI_PASS);  // non-blocking
+  }
+}
+
+void sendTelemetry() {
+  if (!Blynk.connected()) return;
+  if (!isnan(tempC))   Blynk.virtualWrite(V0, tempC);
+  if (!isnan(rh))      Blynk.virtualWrite(V1, rh);
+  Blynk.virtualWrite(V7, STATE_NAME[state]);
+  if (!isnan(tempDht)) Blynk.virtualWrite(V8, tempDht);
+  Blynk.virtualWrite(V5, doneFlag ? 1 : 0);
+  Blynk.virtualWrite(V6, uvOn ? 1 : 0);
+}
+
+// ---------- Setup & loop ----------
+void setup() {
+  Serial.begin(115200);
+
+  relayWrite(PIN_HEATER, false);
+  relayWrite(PIN_FAN, false);
+  relayWrite(PIN_UV, false);
+  pinMode(PIN_LED, OUTPUT);
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_LED, LOW);
+  digitalWrite(PIN_BUZZER, LOW);
+  pinMode(PIN_BTN45, INPUT_PULLUP);
+  pinMode(PIN_BTN50, INPUT_PULLUP);
+  pinMode(PIN_BTNRST, INPUT_PULLUP);
+
+  dht.begin();
+  ds.begin();
+  ds.setResolution(10);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);   // tidak menunggu koneksi
+  Blynk.config(BLYNK_AUTH_TOKEN);
+
+  delay(1500);       // DHT11 butuh waktu stabil
+  sensorTick();      // pembacaan awal
+  Serial.println(F("Siap. State: IDLE"));
+  printHelp();
+}
+
+void loop() {
+  handleNetwork();
+  readButtons();
+  handleSerial();
+
+  unsigned long now = millis();
+
+  if (now - lastSensor >= SENSOR_MS) {
+    lastSensor = now;
+    sensorTick();
+  }
+
+  // Batas sesi 3 jam
+  if (state == DRYING && now - sessionStart >= SESSION_MAX_MS) {
+    finishSession(false);
+  }
+
+  // Kipas pendinginan selesai
+  if (fanOffAt != 0 && now >= fanOffAt && (state == DONE || state == ERROR_SENSOR || state == OVERHEAT)) {
+    fanOn = false;
+    fanOffAt = 0;
+    applyOutputs();
+  }
+
+  // UV-C otomatis mati setelah 30 menit
+  if (uvOn && now - uvStart >= UV_MAX_MS) {
+    setUV(false);
+  }
+
+  if (now - lastTelemetry >= TELEMETRY_MS) {
+    lastTelemetry = now;
+    sendTelemetry();
+  }
+
+  updateBuzzer();
+  updateLed();
+}

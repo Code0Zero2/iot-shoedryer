@@ -10,3 +10,57 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
+      DB_HOST: ${DB_HOST:?Database host belum diatur}
+      DB_PORT: ${DB_PORT:?Database port belum diatur}
+      DB_CONNECTION_LIMIT: ${DB_CONNECTION_LIMIT:?Database connection limit belum diatur}
+      DB_DATABASE: ${MARIADB_DATABASE:?Database name belum diatur}
+      DB_USER: ${MARIADB_USER:?Database user belum diatur}
+      DB_PASSWORD: ${MARIADB_PASSWORD:?Database password belum diatur}
+      MQTT_HOST: ${MQTT_HOST:?MQTT host belum diatur}
+      MQTT_PORT: ${MQTT_PORT:?MQTT port belum diatur}
+      MQTT_USERNAME: ${MQTT_USERNAME:?MQTT username belum diatur}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:?MQTT password belum diatur}
+      MQTT_DEVICE_ID: ${MQTT_DEVICE_ID:-shoe-dryer-01}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET belum diatur}
+    depends_on:
+      mariadb:
+        condition: service_healthy
+
+  mariadb:
+    image: mariadb:11.4
+    container_name: iot-shoedryer-mariadb
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?Root password belum diatur}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:?Database name belum diatur}
+      MARIADB_USER: ${MARIADB_USER:?Database user belum diatur}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?Database password belum diatur}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - mariadb-admin ping --protocol=tcp -h 127.0.0.1 -uroot -p"$${MARIADB_ROOT_PASSWORD}" || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  simulator:
+    build:
+      context: ./simulator
+      dockerfile: Dockerfile
+    container_name: iot-shoedryer-simulator
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      MQTT_HOST: ${MQTT_HOST:?MQTT host belum diatur}
+      MQTT_PORT: ${MQTT_PORT:-8883}
+      MQTT_USERNAME: ${MQTT_USERNAME:?MQTT username belum diatur}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:?MQTT password belum diatur}
+      DEVICE_ID: shoe-dryer-sim-01
+      MQTT_CLIENT_ID: simulator-esp32-shoe-dryer-sim-01
+
+volumes:
+  mariadb_data:

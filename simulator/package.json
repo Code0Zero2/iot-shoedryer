@@ -1,0 +1,13 @@
+{
+  "name": "iot-shoedryer-simulator",
+  "version": "1.0.0",
+  "description": "Virtual ESP32 Shoe Dryer Simulator for IoT Shoe Dryer system",
+  "main": "virtualShoeDryer.js",
+  "scripts": {
+    "start": "node virtualShoeDryer.js",
+    "test": "node virtualShoeDryer.js --test"
+  },
+  "dependencies": {
+    "mqtt": "^5.14.1"
+  }
+}

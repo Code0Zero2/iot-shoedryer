@@ -64,10 +64,11 @@ function Numeral({
 
 export default function Dashboard() {
   const { device, devices, state } = useApp();
-  const { live, events, points, push } = state;
+  const { live, events, points, push, loading, noData, error: liveError } = state;
   const now = useNow();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [info, setInfo] = useState("");
 
   if (devices && !device) {
     return (
@@ -77,7 +78,160 @@ export default function Dashboard() {
       />
     );
   }
-  if (!device || !live) return <PageHead title="Memuat data alat..." />;
+  if (!device) return <PageHead title="Memuat data alat..." />;
+
+  const isSimulator = device.id === "shoe-dryer-sim-01";
+  const deviceTypeLabel = isSimulator ? "Simulator Virtual" : "Perangkat Fisik";
+
+  // 1. Loading awal saat pertama kali memilih atau memuat perangkat
+  if (loading && !live) {
+    return (
+      <PageHead
+        badge={
+          <div className="flex flex-wrap items-center gap-2">
+            <State tone="off">Menghubungkan...</State>
+            <span className="font-mono text-xs text-smoke">ID: {device.id}</span>
+            <span
+              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium border ${
+                isSimulator
+                  ? "bg-indigo-950/70 text-indigo-300 border-indigo-700/50"
+                  : "bg-emerald-950/70 text-emerald-300 border-emerald-700/50"
+              }`}
+            >
+              {deviceTypeLabel}
+            </span>
+          </div>
+        }
+        title={`Memuat data ${device.nama}...`}
+        sub="Mengambil status dan telemetri perangkat terbaru dari cloud."
+      />
+    );
+  }
+
+  // 2. Belum ada snapshot telemetri dari perangkat (HTTP 404)
+  if (noData && !live) {
+    return (
+      <>
+        <PageHead
+          badge={
+            <div className="flex flex-wrap items-center gap-2">
+              <State tone="off">Menunggu telemetri</State>
+              <span className="font-mono text-xs text-smoke">ID: {device.id}</span>
+              <span
+                className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium border ${
+                  isSimulator
+                    ? "bg-indigo-950/70 text-indigo-300 border-indigo-700/50"
+                    : "bg-emerald-950/70 text-emerald-300 border-emerald-700/50"
+                }`}
+              >
+                {deviceTypeLabel}
+              </span>
+            </div>
+          }
+          title={device.nama}
+          sub="Belum ada data telemetri yang diterima dari perangkat ini."
+        />
+
+        <div className="space-y-6">
+          <div className="rounded-xl border border-ash bg-carbon p-6 shadow-hair">
+            <div className="flex items-start gap-4">
+              <div className="rounded-full bg-slate/20 p-2.5 text-cloud">
+                <svg
+                  width="24"
+                  height="24"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden
+                >
+                  <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" />
+                </svg>
+              </div>
+              <div className="flex-1">
+                <h2 className="text-base font-medium text-white">Menunggu Telemetri Pertama</h2>
+                <p className="mt-1 text-sm text-cloud">
+                  Perangkat belum memublikasikan telemetri MQTT ke cloud. Begitu perangkat aktif dan mengirim data pertama, dashboard akan menampilkan metrik suhu, kelembapan, dan kontrol secara otomatis.
+                </p>
+                <div className="mt-4 rounded-lg bg-obsidian p-4 text-xs font-mono text-fog border border-ash/60 space-y-1.5">
+                  <div><span className="text-cloud">Nama Perangkat:</span> {device.nama}</div>
+                  <div><span className="text-cloud">Device ID:</span> {device.id}</div>
+                  <div><span className="text-cloud">Tipe:</span> {deviceTypeLabel}</div>
+                  <div><span className="text-cloud">Status Polling:</span> Memeriksa berkala setiap 5 detik</div>
+                </div>
+                {isSimulator && (
+                  <p className="mt-3 text-xs text-smoke">
+                    💡 Petunjuk simulator: Jalankan simulator perangkat melalui terminal (<code className="text-cloud">node simulator/src/simulator.js</code> atau npm script) agar mulai mengirim data telemetri.
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {events.length > 0 && (
+            <section className="card">
+              <div className="mb-4 flex items-center justify-between">
+                <h2 className="text-sm font-medium text-cloud">Aktivitas Terakhir</h2>
+              </div>
+              <div className="space-y-2">
+                {events.slice(0, 5).map((e, idx) => (
+                  <div key={idx} className="flex items-center justify-between py-2 border-b border-ash/40 last:border-b-0">
+                    <span className="text-xs text-white">{e.teks}</span>
+                    <span className="text-[11px] text-smoke font-mono">{lalu(e.waktu, now)}</span>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+      </>
+    );
+  }
+
+  // 3. Terjadi gangguan API / server sebelum data berhasil diperoleh
+  if (liveError && !live) {
+    return (
+      <>
+        <PageHead
+          badge={
+            <div className="flex flex-wrap items-center gap-2">
+              <State tone="violet">Gangguan Koneksi</State>
+              <span className="font-mono text-xs text-smoke">ID: {device.id}</span>
+              <span
+                className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium border ${
+                  isSimulator
+                    ? "bg-indigo-950/70 text-indigo-300 border-indigo-700/50"
+                    : "bg-emerald-950/70 text-emerald-300 border-emerald-700/50"
+                }`}
+              >
+                {deviceTypeLabel}
+              </span>
+            </div>
+          }
+          title={`Gagal Memuat ${device.nama}`}
+          sub="Terjadi gangguan saat mengambil data live dari server."
+        />
+
+        <div className="rounded-xl border border-rose-900/50 bg-rose-950/20 p-6 text-sm text-cloud shadow-hair">
+          <div className="flex items-start gap-3">
+            <div className="text-rose-400 font-semibold">⚠️</div>
+            <div>
+              <p className="font-medium text-white">Gangguan API / Server</p>
+              <p className="mt-1 text-xs text-rose-200/80">{liveError}</p>
+              <p className="mt-3 text-xs text-smoke">
+                Sistem akan mencoba menghubungkan kembali secara otomatis setiap 5 detik. Pastikan layanan backend aktif dan koneksi internet stabil.
+              </p>
+            </div>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  // 4. Fallback jika live masih null
+  if (!live) return <PageHead title="Memuat data alat..." />;
 
   const sesi = live.sesi;
   const mode = live.desiredMode ?? sesi?.suhuTarget ?? live.switchMode;
@@ -95,21 +249,28 @@ export default function Dashboard() {
       ? Math.max(0, Math.round(live.kelembapan - dry))
       : null;
 
-  async function run(fn: () => Promise<unknown>) {
+  async function runCommand(path: string, body: unknown = {}) {
+    if (!device) return;
     setBusy(true);
     setError("");
+    setInfo("");
     try {
-      await fn();
+      const res = await api<unknown>(`/api/devices/${device.id}/${path}`, body);
+      // Jika mode demo mengembalikan objek Live lengkap, perbarui state
+      if (res && typeof res === "object" && "id" in res && "aktuator" in res) {
+        push(res as Live);
+      } else {
+        const msg =
+          (res as { message?: string })?.message ||
+          "Perintah berhasil dikirim ke Cloud, menunggu konfirmasi perangkat...";
+        setInfo(msg);
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Gagal, coba lagi");
+      setError(e instanceof Error ? e.message : "Gagal memproses perintah");
     } finally {
       setBusy(false);
     }
   }
-  const post =
-    (path: string, body: unknown = {}) =>
-    () =>
-      api<Live>(`/api/devices/${device.id}/${path}`, body).then(push);
   const control = !live.online || busy;
   const modeNote =
     sesi && live.desiredMode != null && live.desiredMode !== sesi.suhuTarget
@@ -139,26 +300,36 @@ export default function Dashboard() {
         title={head.title}
         sub={head.sub}
         badge={
-          live.online ? (
-            <div className="flex flex-nowrap items-center gap-3 whitespace-nowrap">
-              {sesi && (
-                <span className="badge">
-                  <Dot tone="live" />
-                  Sesi berjalan
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span
+              className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium border ${
+                isSimulator
+                  ? "bg-indigo-950/70 text-indigo-300 border-indigo-700/50"
+                  : "bg-emerald-950/70 text-emerald-300 border-emerald-700/50"
+              }`}
+            >
+              {deviceTypeLabel}
+            </span>
+            {live.online && (
+              <div className="flex flex-nowrap items-center gap-2 whitespace-nowrap">
+                {sesi && (
+                  <span className="badge">
+                    <Dot tone="live" />
+                    Sesi berjalan
+                  </span>
+                )}
+                <span className="text-[13px] text-smoke">
+                  Data terakhir {lalu(live.lastSeen, now)}
                 </span>
-              )}
-              <span className="text-[13px] text-smoke">
-                Data terakhir {lalu(live.lastSeen, now)}
-              </span>
-            </div>
-          ) : undefined
+              </div>
+            )}
+          </div>
         }
       />
 
       <div className="grid items-start gap-5 lg:grid-cols-[1fr_360px]">
         <div className="flex min-w-0 flex-col gap-5">
           <section className="card">
-            di{" "}
             <div className="grid grid-cols-2 sm:grid-cols-3">
               <Numeral
                 first
@@ -254,49 +425,77 @@ export default function Dashboard() {
                     { value: 45, label: "45 °C" },
                     { value: 50, label: "50 °C" },
                   ]}
-                  onChange={(v) => run(post("mode", { suhu: v }))}
+                  onChange={(v) => runCommand("mode", { suhu: v })}
                 />
                 <p className="note hidden sm:block">{modeNote}</p>
               </div>
               <div>
                 <div className="ctl-label sm:mt-[26px]!">Lampu UV-C</div>
                 <Seg
-                  value={live.uvManualOff ? "mati" : "nyala"}
-                  disabled={control || !sesi}
+                  value={live.aktuator.uv ? "nyala" : "mati"}
+                  disabled={true}
                   options={[
                     { value: "nyala", label: "Menyala" },
                     { value: "mati", label: "Mati" },
                   ]}
-                  onChange={(v) => run(post("uv", { on: v === "nyala" }))}
+                  onChange={() => {}}
                 />
-                <p className="note hidden sm:block">
-                  Menyala otomatis selama sesi. Kamu bisa mematikannya dari
-                  sini, dan akan menyala lagi di sesi berikutnya.
+                <p className="note hidden sm:block text-smoke">
+                  Kontrol manual UV-C belum didukung firmware saat ini. Lampu UV-C beroperasi otomatis di bawah kendali keselamatan lokal alat.
                 </p>
               </div>
             </div>
             <p className="note sm:hidden">{modeNote}</p>
 
-            <div className="mt-4 flex items-center justify-between gap-3 border-t border-ash pt-4 sm:mt-0 sm:block sm:border-0 sm:pt-0">
-              <div className="ctl-label mb-0! mt-0! sm:mb-2.5! sm:mt-[26px]!">
+            <div className="mt-4 border-t border-ash pt-4 sm:mt-0 sm:border-0 sm:pt-0">
+              <div className="ctl-label mb-2! sm:mt-[26px]!">
                 Sesi
               </div>
-              <button
-                className="btn btn-primary px-4! py-2.5! text-[13px]! sm:px-6! sm:py-3! sm:text-sm!"
-                disabled={control || mode == null}
-                onClick={() => run(post("restart", { suhu: mode }))}
-              >
-                Mulai ulang sesi
-              </button>
+              {sesi ? (
+                <div>
+                  <button
+                    className="btn w-full bg-red-900/60 hover:bg-red-800 text-red-200 border border-red-700/50 px-4! py-2.5! text-[13px]! sm:px-6! sm:py-3! sm:text-sm! font-medium transition-colors"
+                    disabled={control}
+                    onClick={() => {
+                      if (window.confirm("Hentikan proses pengeringan sekarang? Perintah stop akan dikirim melalui Cloud.")) {
+                        runCommand("stop");
+                      }
+                    }}
+                  >
+                    {busy ? "Mengirim perintah..." : "Hentikan Sesi"}
+                  </button>
+                  <p className="note mt-2 text-smoke">
+                    Perintah stop dikirim melalui Cloud (bukan emergency stop fisik). Penghentian pemanas bergantung pada koneksi internet alat.
+                  </p>
+                </div>
+              ) : (
+                <div>
+                  <button
+                    className="btn btn-primary w-full px-4! py-2.5! text-[13px]! sm:px-6! sm:py-3! sm:text-sm!"
+                    disabled={control || mode == null}
+                    onClick={() => runCommand("restart", { suhu: mode })}
+                  >
+                    {busy ? "Mengirim perintah..." : "Mulai sesi pengeringan"}
+                  </button>
+                  <p className="note mt-2 hidden sm:block">
+                    {modeNote}
+                  </p>
+                </div>
+              )}
             </div>
-            <p className="note hidden sm:block">
-              Switch dikunci selama sesi. Perubahan mode berlaku setelah sesi
-              dimulai ulang.
-            </p>
+
+            {info && (
+              <p
+                role="status"
+                className="mt-3 text-[13px] leading-normal text-emerald-400"
+              >
+                {info}
+              </p>
+            )}
             {error && (
               <p
                 role="alert"
-                className="mt-3 text-[13px] leading-normal text-white"
+                className="mt-3 text-[13px] leading-normal text-red-400"
               >
                 {error}
               </p>
