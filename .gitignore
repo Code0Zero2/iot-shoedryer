@@ -42,3 +42,6 @@ Thumbs.db
 # Local credentials
 .env
 secrets.h
+
+# Local AI agent instructions
+CLAUDE.md
