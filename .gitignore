@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+secrets.h
+firmware/**/secrets.h
 
 # Node.js
 node_modules/
@@ -30,3 +32,16 @@ Thumbs.db
 # Backup files
 *.bak
 *.old
+
+# Local backup files
+*.backup
+*.bak
+*.bak.*
+*.bak[0-9]*
+
+# Local credentials
+.env
+secrets.h
+
+# Local AI agent instructions
+CLAUDE.md
