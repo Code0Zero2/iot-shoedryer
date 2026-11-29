@@ -602,7 +602,7 @@ async function runSessionLifecycleTests() {
     console.log("✓ Test 18: Pending start yang kedaluwarsa dibersihkan secara otomatis saat inisialisasi.");
 
     // -------------------------------------------------------------------------
-    // Test Tambahan: Selesai normal (kering <= 45%)
+    // Test Tambahan: Selesai normal (kering <= 25%) & batas atas (RH 26%)
     // -------------------------------------------------------------------------
     sessionService.clearSessionServiceState();
     mockDb.dryingSessions.forEach((s) => {
@@ -637,7 +637,7 @@ async function runSessionLifecycleTests() {
         message_id: "msg-nd-done",
         device_id: "shoe-dryer-01",
         measured_at: "2026-11-15T15:45:00.000Z",
-        sensors: { temperature: 45.0, humidity: 38.0, heater_temperature: 42.0 }, // RH 38% <= 45%
+        sensors: { temperature: 45.0, humidity: 24.0, heater_temperature: 42.0 }, // RH 24% <= 25%
         actuators: { heater: false, fan: true, uv: false, buzzer: false },
         state: { system: "DONE", temperature_target: null },
         session_id: uuidNormalDry
@@ -646,9 +646,75 @@ async function runSessionLifecycleTests() {
     const sessionNd = mockDb.dryingSessions.find((s) => s.session_uuid === uuidNormalDry);
     assert.strictEqual(sessionNd.status_akhir, "selesai");
     assert.strictEqual(sessionNd.alasan_akhir, "selesai_normal");
-    assert.strictEqual(sessionNd.kelembapan_akhir, 38.0);
+    assert.strictEqual(sessionNd.kelembapan_akhir, 24.0);
     assert.strictEqual(sessionNd.durasi_detik, 2700); // 45 menit = 2700 detik
-    console.log("✓ Test Tambahan: Selesai normal (kering) mencatat status 'selesai' dan 'selesai_normal'.");
+
+    // Batas tepat 25% juga selesai_normal
+    const uuidBoundary25 = "uuid-boundary-25";
+    await sessionService.registerPendingStart({
+        sessionUuid: uuidBoundary25,
+        deviceId: "shoe-dryer-01",
+        userId: 1,
+        targetTemp: 50,
+        source: "web"
+    });
+    await sessionService.handleTelemetryLifecycle({
+        schema_version: 1,
+        message_id: "msg-b25-start",
+        device_id: "shoe-dryer-01",
+        measured_at: "2026-11-15T16:00:00.000Z",
+        sensors: { temperature: 35.0, humidity: 60.0, heater_temperature: 40.0 },
+        actuators: { heater: true, fan: true, uv: false, buzzer: false },
+        state: { system: "DRYING", temperature_target: 50 },
+        session_id: uuidBoundary25
+    });
+    await sessionService.handleTelemetryLifecycle({
+        schema_version: 1,
+        message_id: "msg-b25-done",
+        device_id: "shoe-dryer-01",
+        measured_at: "2026-11-15T16:30:00.000Z",
+        sensors: { temperature: 48.0, humidity: 25.0, heater_temperature: 49.0 }, // RH tepat 25%
+        actuators: { heater: false, fan: true, uv: false, buzzer: false },
+        state: { system: "DONE", temperature_target: null },
+        session_id: uuidBoundary25
+    });
+    const sessionB25 = mockDb.dryingSessions.find((s) => s.session_uuid === uuidBoundary25);
+    assert.strictEqual(sessionB25.status_akhir, "selesai");
+    assert.strictEqual(sessionB25.alasan_akhir, "selesai_normal");
+
+    // Batas 26% (< 3 jam, bukan stop manual) tidak dianggap selesai_normal
+    const uuidAbove25 = "uuid-above-25";
+    await sessionService.registerPendingStart({
+        sessionUuid: uuidAbove25,
+        deviceId: "shoe-dryer-01",
+        userId: 1,
+        targetTemp: 45,
+        source: "web"
+    });
+    await sessionService.handleTelemetryLifecycle({
+        schema_version: 1,
+        message_id: "msg-a25-start",
+        device_id: "shoe-dryer-01",
+        measured_at: "2026-11-15T17:00:00.000Z",
+        sensors: { temperature: 35.0, humidity: 60.0, heater_temperature: 40.0 },
+        actuators: { heater: true, fan: true, uv: false, buzzer: false },
+        state: { system: "DRYING", temperature_target: 45 },
+        session_id: uuidAbove25
+    });
+    await sessionService.handleTelemetryLifecycle({
+        schema_version: 1,
+        message_id: "msg-a25-done",
+        device_id: "shoe-dryer-01",
+        measured_at: "2026-11-15T17:20:00.000Z",
+        sensors: { temperature: 44.0, humidity: 26.0, heater_temperature: 44.0 }, // RH 26% > 25%
+        actuators: { heater: false, fan: true, uv: false, buzzer: false },
+        state: { system: "DONE", temperature_target: null },
+        session_id: uuidAbove25
+    });
+    const sessionA25 = mockDb.dryingSessions.find((s) => s.session_uuid === uuidAbove25);
+    assert.strictEqual(sessionA25.status_akhir, "dibatalkan");
+    assert.strictEqual(sessionA25.alasan_akhir, "unknown");
+    console.log("✓ Test Tambahan: Selesai normal (RH 24% & 25%) -> 'selesai_normal', RH 26% (<3 jam) -> 'dibatalkan/unknown'.");
 
     // =========================================================================
     // WEB-3E-B2.1 RELIABILITY FIX TESTS

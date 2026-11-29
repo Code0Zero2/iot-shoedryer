@@ -1,5 +1,5 @@
 const ONLINE_TIMEOUT_MS = 10000;
-const DRY_HUMIDITY_LIMIT = 45;
+const DRY_HUMIDITY_LIMIT = 25;
 
 function mapDeviceStateToLive(snapshot, desiredMode = null) {
     if (!snapshot) {

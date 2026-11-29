@@ -70,7 +70,7 @@ void relayWrite(int pin, bool on) {
 // ---------- Parameter Operasional & Batas Keselamatan ----------
 const float HYST_ON_OFFSET     = 2.0;   // heater ON saat suhu <= target - 2
 const float OVERHEAT_OFFSET    = 3.0;   // OVERHEAT saat suhu >= target + 3
-const float RH_DRY             = 45.0;  // kering bila RH <= 45%
+const float RH_DRY             = 25.0;  // kering bila RH <= 25%
 const unsigned long DRY_HOLD_MS    = 3UL * 60UL * 1000UL;   // 3 menit
 const unsigned long COOLDOWN_MS    = 60UL * 1000UL;         // kipas 1 menit
 const unsigned long SESSION_MAX_MS = 3UL * 60UL * 60UL * 1000UL; // 3 jam
@@ -161,6 +161,18 @@ float tempDht = NAN;   // DHT11
 float rh = NAN;
 int dsFail = 0, dhtFail = 0;
 
+bool isSensorHealthy() {
+  bool dsValid = !isnan(tempC) && !isinf(tempC) &&
+                 (tempC != DEVICE_DISCONNECTED_C) &&
+                 (tempC > -40.0f) && (tempC < 120.0f) && (tempC != 85.0f);
+  bool dhtValid = !isnan(tempDht) && !isinf(tempDht) &&
+                  !isnan(rh) && !isinf(rh) &&
+                  (rh >= 0.0f) && (rh <= 100.0f);
+  bool countersOk = (dsFail < SENSOR_FAIL_MAX) && (dhtFail < SENSOR_FAIL_MAX);
+
+  return dsValid && dhtValid && countersOk;
+}
+
 bool heaterOn = false, fanOn = false, uvOn = false;
 bool doneFlag = false;
 bool dryTimerActive = false;
@@ -170,10 +182,27 @@ unsigned long fanOffAt = 0, uvStart = 0;
 unsigned long lastSensor = 0, lastTelemetry = 0;
 
 // ---------- Manajemen Jaringan & NTP ----------
+struct WifiCredential {
+  const char* ssid;
+  const char* pass;
+};
+
+const WifiCredential WIFI_LIST[] = {
+#ifdef WIFI_NETWORKS
+  WIFI_NETWORKS
+#else
+  { WIFI_SSID, WIFI_PASS }
+#endif
+};
+const int WIFI_COUNT = (int)(sizeof(WIFI_LIST) / sizeof(WIFI_LIST[0]));
+
 unsigned long lastNetTry = 0;
-const unsigned long NET_RETRY_INTERVAL = 15000; // coba sambung ulang Wi-Fi tiap 15 detik
+const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000; // timeout 15 detik per Wi-Fi
+const unsigned long WIFI_ALL_FAIL_WAIT_MS   = 5000;  // jeda 5 detik jika semua Wi-Fi gagal
 bool wifiWasConnected = false;
 bool ntpWasSynced = false;
+int wifiIndex = 0;
+bool wifiInCooldown = false;
 
 bool isTimeSynced() {
   time_t now = time(nullptr);
@@ -228,12 +257,14 @@ void applyOutputs() {
   // 3. Heater tidak boleh ON jika koneksi Wi-Fi terputus.
   // 4. Heater tidak boleh ON jika koneksi MQTT terputus.
   // 5. Heater tidak boleh ON jika safety latch aktif.
+  // 6. UV-C hanya boleh ON pada status DRYING serta koneksi Wi-Fi & MQTT aktif.
   bool wifiOk = (WiFi.status() == WL_CONNECTED);
   bool mqttOk = mqttClient.connected();
   bool h = heaterOn && fanOn && (state == DRYING) && wifiOk && mqttOk && !mqttSafetyLatch;
+  bool actualUv = uvOn && (state == DRYING) && wifiOk && mqttOk;
   relayWrite(PIN_HEATER, h);
   relayWrite(PIN_FAN, fanOn);
-  relayWrite(PIN_UV, uvOn);
+  relayWrite(PIN_UV, actualUv);
 }
 
 void updateLed() {
@@ -255,11 +286,17 @@ void updateLed() {
 
 // ---------- UV-C ----------
 void setUV(bool on) {
-  if (on && (state == ERROR_SENSOR || state == OVERHEAT)) {
-    on = false;  // UV-C dilarang saat error
+  // UV-C dilarang ON di luar status DRYING atau saat kondisi error
+  if (on && (state != DRYING || state == ERROR_SENSOR || state == OVERHEAT)) {
+    on = false;
+  }
+  // Hanya catat waktu mulai pada rising edge (transisi OFF -> ON) agar timer 30 menit tidak ter-reset berulang
+  if (on && !uvOn) {
+    uvStart = millis();
+  } else if (!on) {
+    uvStart = 0;
   }
   uvOn = on;
-  if (on) uvStart = millis();
   applyOutputs();
 }
 
@@ -271,6 +308,7 @@ void goIdle() {
   fanOffAt = 0;
   doneFlag = false;
   dryTimerActive = false;
+  setUV(false); // Pastikan UV-C mati saat IDLE
   currentSessionId[0] = '\0';
   terminalTelemetrySent = false;
   idleSelectedTarget = 45; // Reset pilihan target awal ke 45 C saat sistem IDLE
@@ -283,6 +321,18 @@ void startDrying(float target) {
     startBeeps(1);  // harus reset dulu atau menunggu otorisasi cloud baru
     return;
   }
+
+  // Validasi kesehatan sensor sebelum mengaktifkan aktuator
+  if (!isSensorHealthy()) {
+    heaterOn = false;
+    uvOn = false;
+    applyOutputs();
+    startBeeps(3);
+    Serial.printf("[SAFETY] startDrying ditolak: Sensor belum sehat (dsFail=%d/%d, dhtFail=%d/%d, tempC=%.1f, tempDht=%.1f, rh=%.1f)\n",
+                  dsFail, SENSOR_FAIL_MAX, dhtFail, SENSOR_FAIL_MAX, tempC, tempDht, rh);
+    return;
+  }
+
   targetC = target;
   state = DRYING;
   doneFlag = false;
@@ -320,6 +370,7 @@ void finishSession(bool dry) {
   heaterOn = false;
   fanOn = true;                      // kipas tetap menyala 1 menit
   fanOffAt = millis() + COOLDOWN_MS;
+  setUV(false);                      // Pastikan UV-C mati saat sesi selesai
   applyOutputs();
   terminalTelemetrySent = false;
   sendTelemetry();                   // kirim segera telemetri terminal jika online
@@ -340,6 +391,7 @@ void enterFault(int s) {
   fanOn = true;                      // pendinginan darurat
   fanOffAt = millis() + COOLDOWN_MS;
   uvOn = false;
+  uvStart = 0;
   applyOutputs();
   terminalTelemetrySent = false;
   sendTelemetry();
@@ -400,8 +452,8 @@ void printHelp() {
   Serial.println(F("--- Perintah Serial Monitor (Fase 2A: MQTT over TLS) ---"));
   Serial.println(F("m = simulasi tombol MODE (toggle 45/50 C)"));
   Serial.println(F("1 = request mulai 45 C via Cloud     | 2 = request mulai 50 C via Cloud"));
-  Serial.println(F("r = stop/reset                       | u = UV-C on/off"));
-  Serial.println(F("s = tampilkan status & waktu NTP     | ? = bantuan"));
+  Serial.println(F("r = stop/reset                       | s = tampilkan status & waktu NTP"));
+  Serial.println(F("? = bantuan"));
   Serial.println(F("(set Serial Monitor ke 115200 baud)"));
 }
 
@@ -421,11 +473,7 @@ void handleSerial() {
       Serial.println(F("[CMD] Serial 'r': Perintah Stop/Reset"));
       handleStopReset();
     } else if (c == 'u' || c == 'U') {
-      Serial.println(F("[CMD] Toggle UV-C"));
-      setUV(!uvOn);
-      if (!uvOn && (state == ERROR_SENSOR || state == OVERHEAT)) {
-        Serial.println(F("UV-C ditolak: sistem dalam kondisi error"));
-      }
+      Serial.println(F("[CMD] Kontrol manual UV-C via serial dinonaktifkan (hanya melalui Dashboard)."));
     } else if (c == 's' || c == 'S') {
       printStatus(dsFail == 0, dhtFail == 0);
     } else if (c == '?') {
@@ -444,8 +492,29 @@ void sensorTick() {
   bool dsOk  = (t != DEVICE_DISCONNECTED_C) && (t > -40.0) && (t < 120.0) && (t != 85.0);
   bool dhtOk = !isnan(h) && !isnan(td);
 
-  if (dsOk)  { tempC = t; dsFail = 0; } else dsFail++;
-  if (dhtOk) { rh = h; tempDht = td; dhtFail = 0; } else dhtFail++;
+  if (dsOk) {
+    tempC = t;
+    dsFail = 0;
+  } else {
+    dsFail++;
+    if (dsFail >= SENSOR_FAIL_MAX) {
+      dsFail = SENSOR_FAIL_MAX;
+      tempC = NAN;
+    }
+  }
+
+  if (dhtOk) {
+    rh = h;
+    tempDht = td;
+    dhtFail = 0;
+  } else {
+    dhtFail++;
+    if (dhtFail >= SENSOR_FAIL_MAX) {
+      dhtFail = SENSOR_FAIL_MAX;
+      tempDht = NAN;
+      rh = NAN;
+    }
+  }
 
   printStatus(dsOk, dhtOk);
 
@@ -471,7 +540,7 @@ void sensorTick() {
   if (tempC >= targetC) heaterOn = false;
   else if (tempC <= targetC - HYST_ON_OFFSET) heaterOn = true;
 
-  // Deteksi kering: RH <= 45% selama 3 menit berturut-turut
+  // Deteksi kering: RH <= 25% selama 3 menit berturut-turut
   if (dhtOk) {
     if (rh <= RH_DRY) {
       if (!dryTimerActive) { dryTimerActive = true; dryStart = millis(); }
@@ -519,9 +588,10 @@ bool sendButtonRequest(int targetTemp) {
     return false;
   }
 
-  // 4. Pemeriksaan status fault sensor / overheat lokal
-  if (state == ERROR_SENSOR || state == OVERHEAT) {
-    Serial.printf("[TOMBOL] Permintaan ditolak: Sistem dalam status fault (%s). Lakukan reset terlebih dahulu.\n", STATE_NAME[state]);
+  // 4. Pemeriksaan status fault sensor / overheat lokal dan kesehatan sensor
+  if (state == ERROR_SENSOR || state == OVERHEAT || !isSensorHealthy()) {
+    Serial.printf("[TOMBOL] Permintaan ditolak: Sensor tidak sehat atau sistem dalam status fault (%s, dsFail=%d/%d, dhtFail=%d/%d).\n",
+                  STATE_NAME[state], dsFail, SENSOR_FAIL_MAX, dhtFail, SENSOR_FAIL_MAX);
     startBeeps(2);
     return false;
   }
@@ -625,9 +695,10 @@ bool sendStopRequest() {
 }
 
 void handleModeButton() {
-  // 1. Ketika DONE dengan cooldown aktif atau FAULT, tombol MODE diabaikan
-  if (state == ERROR_SENSOR || state == OVERHEAT) {
-    Serial.printf("[TOMBOL MODE] Diabaikan: Sistem dalam status fault (%s).\n", STATE_NAME[state]);
+  // 1. Ketika DONE dengan cooldown aktif, FAULT, atau sensor tidak sehat, tombol MODE diabaikan
+  if (state == ERROR_SENSOR || state == OVERHEAT || !isSensorHealthy()) {
+    Serial.printf("[TOMBOL MODE] Diabaikan: Sensor tidak sehat atau sistem dalam status fault (%s, dsFail=%d/%d, dhtFail=%d/%d).\n",
+                  STATE_NAME[state], dsFail, SENSOR_FAIL_MAX, dhtFail, SENSOR_FAIL_MAX);
     startBeeps(2);
     return;
   }
@@ -713,14 +784,28 @@ void readButtons() {
 }
 
 // ---------- Manajemen Jaringan Wi-Fi & NTP (Non-Blocking) ----------
+void startWifiAttempt(int idx, unsigned long now) {
+  if (WIFI_COUNT <= 0) return;
+  if (idx < 0 || idx >= WIFI_COUNT) idx = 0;
+  wifiIndex = idx;
+  wifiInCooldown = false;
+  lastNetTry = now;
+  WiFi.disconnect(false);
+  WiFi.begin(WIFI_LIST[wifiIndex].ssid, WIFI_LIST[wifiIndex].pass);
+  Serial.printf("[WIFI] Mencoba prioritas %d/%d (indeks %d, timeout %lu ms)...\n",
+                wifiIndex + 1, WIFI_COUNT, wifiIndex, WIFI_CONNECT_TIMEOUT_MS);
+}
+
 void handleNetwork() {
   bool isConnected = (WiFi.status() == WL_CONNECTED);
 
   if (isConnected) {
     if (!wifiWasConnected) {
       wifiWasConnected = true;
+      wifiInCooldown = false;
       Serial.println(F("--------------------------------------------------"));
-      Serial.println(F("[WIFI] Berhasil terhubung!"));
+      Serial.printf("[WIFI] Berhasil terhubung (prioritas %d/%d, indeks %d)\n",
+                    wifiIndex + 1, WIFI_COUNT, wifiIndex);
       Serial.print(F("[WIFI] IP Address: "));
       Serial.println(WiFi.localIP());
       Serial.print(F("[WIFI] RSSI      : "));
@@ -741,32 +826,58 @@ void handleNetwork() {
       Serial.print(F("[NTP] Waktu UTC tersinkronisasi: "));
       Serial.println(isoBuf);
     }
-  } else {
-    if (wifiWasConnected) {
-      wifiWasConnected = false;
-      Serial.println(F("--------------------------------------------------"));
-      Serial.println(F("[WIFI] Koneksi terputus!"));
-      Serial.println(F("--------------------------------------------------"));
+    return;
+  }
 
-      if (mqttClient.connected()) {
-        mqttClient.disconnect();
-      }
+  unsigned long now = millis();
 
-      // Safety rule: jika Wi-Fi terputus, heater harus segera dimatikan
-      if (heaterOn) {
-        Serial.println(F("[SAFETY] Wi-Fi terputus saat heater aktif -> Mematikan heater segera!"));
-        heaterOn = false;
-        applyOutputs();
-      }
+  // Safety disconnect diproses terlebih dahulu sebelum percobaan reconnect apa pun
+  if (wifiWasConnected) {
+    wifiWasConnected = false;
+    Serial.println(F("--------------------------------------------------"));
+    Serial.printf("[WIFI] Koneksi terputus (status=%d, prioritas sebelumnya %d/%d)\n",
+                  (int)WiFi.status(), wifiIndex + 1, WIFI_COUNT);
+    Serial.println(F("--------------------------------------------------"));
+
+    if (mqttClient.connected()) {
+      mqttClient.disconnect();
     }
 
-    // Reconnect non-blocking setiap 15 detik (tanpa reboot looping)
-    unsigned long now = millis();
-    if (now - lastNetTry >= NET_RETRY_INTERVAL) {
+    // Safety rule: jika Wi-Fi terputus, heater dan UV harus segera dimatikan
+    if (heaterOn || uvOn) {
+      Serial.println(F("[SAFETY] Wi-Fi terputus saat heater/UV aktif -> Mematikan segera!"));
+      heaterOn = false;
+      setUV(false);
+    } else {
+      applyOutputs();
+    }
+
+    // Setelah safety diproses, mulai failover dari prioritas tertinggi (indeks 0)
+    startWifiAttempt(0, now);
+    return;
+  }
+
+  // Jika seluruh jaringan gagal, tunggu jeda 5 detik sebelum mengulang dari indeks 0
+  if (wifiInCooldown) {
+    if (now - lastNetTry >= WIFI_ALL_FAIL_WAIT_MS) {
+      startWifiAttempt(0, now);
+    }
+    return;
+  }
+
+  // Timeout tetap 15 detik per Wi-Fi (termasuk WL_NO_SSID_AVAIL dan WL_CONNECT_FAILED)
+  if (now - lastNetTry >= WIFI_CONNECT_TIMEOUT_MS) {
+    Serial.printf("[WIFI] Timeout prioritas %d/%d (indeks %d, status=%d, durasi=%lu ms)\n",
+                  wifiIndex + 1, WIFI_COUNT, wifiIndex, (int)WiFi.status(), now - lastNetTry);
+
+    if (wifiIndex + 1 < WIFI_COUNT) {
+      startWifiAttempt(wifiIndex + 1, now);
+    } else {
+      WiFi.disconnect(false);
+      wifiInCooldown = true;
       lastNetTry = now;
-      Serial.println(F("[WIFI] Mencoba menyambung kembali ke AP..."));
-      WiFi.disconnect();
-      WiFi.begin(WIFI_SSID, WIFI_PASS);
+      Serial.printf("[WIFI] Seluruh %d jaringan gagal. Menunggu %lu ms sebelum mengulang dari indeks 0...\n",
+                    WIFI_COUNT, WIFI_ALL_FAIL_WAIT_MS);
     }
   }
 }
@@ -804,6 +915,9 @@ void handleMqtt() {
     Serial.println(F("--------------------------------------------------"));
     Serial.println(F("[MQTT] Koneksi terputus dari broker!"));
     Serial.println(F("--------------------------------------------------"));
+
+    // Matikan UV-C seketika dan reset state agar tidak auto-ON saat reconnect
+    setUV(false);
 
     // Jika sedang dalam status DRYING, segera aktifkan safety latch dan batalkan sesi
     if (state == DRYING) {
@@ -902,10 +1016,43 @@ bool extractJsonInt(const char* json, const char* key, int* outVal) {
   return false;
 }
 
+bool extractJsonBool(const char* json, const char* key, bool* outVal) {
+  if (!json || !key || !outVal) return false;
+  size_t keyLen = strlen(key);
+  const char* p = json;
+
+  while (*p) {
+    if (*p == '\"') {
+      const char* keyStart = p + 1;
+      const char* keyEnd = strchr(keyStart, '\"');
+      if (!keyEnd) return false;
+      size_t foundKeyLen = keyEnd - keyStart;
+      if (foundKeyLen == keyLen && strncmp(keyStart, key, keyLen) == 0) {
+        const char* colon = keyEnd + 1;
+        while (*colon == ' ' || *colon == '\t' || *colon == '\r' || *colon == '\n') colon++;
+        if (*colon == ':') {
+          const char* valStart = colon + 1;
+          while (*valStart == ' ' || *valStart == '\t' || *valStart == '\r' || *valStart == '\n') valStart++;
+          if (strncmp(valStart, "true", 4) == 0) {
+            *outVal = true;
+            return true;
+          } else if (strncmp(valStart, "false", 5) == 0) {
+            *outVal = false;
+            return true;
+          }
+          return false;
+        }
+      }
+      p = keyEnd + 1;
+    } else {
+      p++;
+    }
+  }
+  return false;
+}
+
 time_t parseIsoTimestamp(const char* isoStr) {
   if (!isoStr || strlen(isoStr) < 19) return 0;
-  struct tm tmTime;
-  memset(&tmTime, 0, sizeof(tmTime));
   int year, month, day, hour, min, sec;
   if (sscanf(isoStr, "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour, &min, &sec) < 6) {
     return 0;
@@ -914,13 +1061,33 @@ time_t parseIsoTimestamp(const char* isoStr) {
       hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 60) {
     return 0;
   }
-  tmTime.tm_year = year - 1900;
-  tmTime.tm_mon = month - 1;
-  tmTime.tm_mday = day;
-  tmTime.tm_hour = hour;
-  tmTime.tm_min = min;
-  tmTime.tm_sec = sec;
-  return timegm(&tmTime);
+
+  // Validasi jumlah hari sesuai bulan dan tahun kabisat
+  bool isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+  int maxDay = 31;
+  if (month == 4 || month == 6 || month == 9 || month == 11) {
+    maxDay = 30;
+  } else if (month == 2) {
+    maxDay = isLeap ? 29 : 28;
+  }
+  if (day > maxDay) {
+    return 0;
+  }
+
+  // Konversi UTC ke Unix epoch (detik sejak 1970-01-01 00:00:00 UTC) tanpa dependensi timegm() / mktime()
+  long leapDaysBeforeYear = ((year - 1) / 4) - ((year - 1) / 100) + ((year - 1) / 400) - 477;
+  long days = (long)(year - 1970) * 365L + leapDaysBeforeYear;
+
+  static const int daysBeforeMonth[12] = {
+    0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334
+  };
+  days += daysBeforeMonth[month - 1];
+  if (month > 2 && isLeap) {
+    days += 1;
+  }
+  days += (day - 1);
+
+  return (time_t)((int64_t)days * 86400LL + (int64_t)hour * 3600LL + (int64_t)min * 60LL + (int64_t)sec);
 }
 
 // ---------- Pengiriman ACK MQTT (Fase 2B-2) ----------
@@ -1138,10 +1305,11 @@ void handleMqttMessage(char* topic, byte* payloadBytes, unsigned int length) {
       return;
     }
 
-    // Validasi proteksi sensor error dan overheat lokal
-    if (state == ERROR_SENSOR || state == OVERHEAT) {
-      Serial.printf("[CMD] Ditolak: Sistem dalam kondisi fault (%s)\n", STATE_NAME[state]);
-      sendAck(cmdId, cmdSessionId, "rejected", "System in fault state");
+    // Validasi proteksi sensor error, overheat, dan kesehatan sensor lokal
+    if (state == ERROR_SENSOR || state == OVERHEAT || !isSensorHealthy()) {
+      Serial.printf("[CMD] Ditolak: Sensor tidak sehat atau sistem dalam kondisi fault (state=%s, dsFail=%d/%d, dhtFail=%d/%d)\n",
+                    STATE_NAME[state], dsFail, SENSOR_FAIL_MAX, dhtFail, SENSOR_FAIL_MAX);
+      sendAck(cmdId, cmdSessionId, "rejected", "Sensors not healthy or system in fault state");
       recordCommandAck(cmdId, "rejected");
       return;
     }
@@ -1219,6 +1387,50 @@ void handleMqttMessage(char* topic, byte* payloadBytes, unsigned int length) {
     sendAck(cmdId, hasSessionId ? cmdSessionId : currentSessionId, "applied");
     recordCommandAck(cmdId, "applied");
 
+  } else if (strcmp(cmdType, "set_uv") == 0) {
+    // Validasi data.enabled sebagai boolean
+    bool uvTarget = false;
+    if (!extractJsonBool(json, "enabled", &uvTarget)) {
+      Serial.println(F("[CMD] Ditolak: data.enabled (boolean) tidak ditemukan"));
+      sendAck(cmdId, hasSessionId ? cmdSessionId : currentSessionId, "rejected", "Missing or invalid enabled field");
+      recordCommandAck(cmdId, "rejected");
+      return;
+    }
+
+    // Jika perintah meminta ON (enabled == true):
+    if (uvTarget) {
+      // 1. Validasi: UV-C hanya boleh ON pada status DRYING
+      if (state != DRYING) {
+        Serial.printf("[CMD] Ditolak: UV-C hanya dapat dinyalakan pada status DRYING (state saat ini: %s)\n", STATE_NAME[state]);
+        sendAck(cmdId, hasSessionId ? cmdSessionId : currentSessionId, "rejected", "UV-C can only be turned ON during DRYING state");
+        recordCommandAck(cmdId, "rejected");
+        return;
+      }
+
+      // 2. Validasi session_id harus ada dan cocok dengan sesi aktif saat ini
+      if (!hasSessionId || strlen(cmdSessionId) == 0 || strlen(currentSessionId) == 0 || strcmp(cmdSessionId, currentSessionId) != 0) {
+        Serial.printf("[CMD] Ditolak: session_id set_uv ('%s') tidak cocok dengan sesi aktif ('%s')\n", cmdSessionId, currentSessionId);
+        sendAck(cmdId, hasSessionId ? cmdSessionId : nullptr, "rejected", "session_id mismatch");
+        recordCommandAck(cmdId, "rejected");
+        return;
+      }
+    } else {
+      // Jika perintah meminta OFF: jika menyertakan session_id dan ada sesi aktif, pastikan tidak bentrok
+      if (hasSessionId && strlen(cmdSessionId) > 0 && strlen(currentSessionId) > 0 && strcmp(cmdSessionId, currentSessionId) != 0) {
+        Serial.printf("[CMD] Ditolak: session_id set_uv ('%s') tidak cocok dengan sesi aktif ('%s')\n", cmdSessionId, currentSessionId);
+        sendAck(cmdId, cmdSessionId, "rejected", "session_id mismatch");
+        recordCommandAck(cmdId, "rejected");
+        return;
+      }
+    }
+
+    // Terapkan perintah UV-C
+    setUV(uvTarget);
+    Serial.printf("[CMD] set_uv DITERAPKAN: Lampu UV-C %s\n", uvTarget ? "ON" : "OFF");
+    sendAck(cmdId, hasSessionId ? cmdSessionId : currentSessionId, "applied");
+    recordCommandAck(cmdId, "applied");
+    sendTelemetry(); // Segera kirim snapshot telemetri terupdate
+
   } else {
     Serial.printf("[CMD] Ditolak: Tipe perintah tidak dikenal '%s'\n", cmdType);
     sendAck(cmdId, hasSessionId ? cmdSessionId : nullptr, "rejected", "Unknown command type");
@@ -1267,6 +1479,7 @@ void sendTelemetry() {
   bool wifiOk = (WiFi.status() == WL_CONNECTED);
   bool mqttOk = mqttClient.connected();
   bool actualHeater = heaterOn && fanOn && (state == DRYING) && wifiOk && mqttOk && !mqttSafetyLatch;
+  bool actualUv = uvOn && (state == DRYING) && wifiOk && mqttOk;
 
   // Format target suhu: angka 45/50 atau null
   char sTarget[16];
@@ -1302,7 +1515,7 @@ void sendTelemetry() {
     sHeaterTemp,
     actualHeater ? "true" : "false",
     fanOn ? "true" : "false",
-    uvOn ? "true" : "false",
+    actualUv ? "true" : "false",
     (buzOn || beepsLeft > 0) ? "true" : "false",
     STATE_NAME[state],
     sTarget,
@@ -1352,7 +1565,8 @@ void setup() {
 
   // 2. Inisialisasi Wi-Fi Station non-blocking (kredensial dari secrets.h)
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.setAutoReconnect(false);
+  startWifiAttempt(0, millis());
 
   // 3. Konfigurasi TLS Client dengan Root CA & Pengaturan MQTT Client
   tlsClient.setCACert(ROOT_CA_CERT);
@@ -1417,6 +1631,7 @@ void loop() {
   // UV-C otomatis mati setelah batas durasi 30 menit
   if (uvOn && now - uvStart >= UV_MAX_MS) {
     setUV(false);
+    sendTelemetry(); // Segera kirim update telemetri saat UV-C mati otomatis
   }
 
   updateBuzzer();

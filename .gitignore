@@ -32,3 +32,13 @@ Thumbs.db
 # Backup files
 *.bak
 *.old
+
+# Local backup files
+*.backup
+*.bak
+*.bak.*
+*.bak[0-9]*
+
+# Local credentials
+.env
+secrets.h

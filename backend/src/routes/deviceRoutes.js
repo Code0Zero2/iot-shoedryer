@@ -8,7 +8,8 @@ const { getDeviceControlState, setDesiredMode } = require("../services/deviceCon
 const {
     sendModeCommand,
     sendStartCommand,
-    sendStopCommand
+    sendStopCommand,
+    sendUvCommand
 } = require("../services/commandService");
 const sessionService = require("../services/sessionService");
 const eventService = require("../services/eventService");
@@ -403,6 +404,73 @@ router.post("/:id/mode", requireAdmin, async (req, res) => {
         console.error("Process mode command error:", error.message);
         return res.status(503).json({
             error: "Gagal mempublikasikan perintah mode ke broker MQTT"
+        });
+    }
+});
+
+/**
+ * POST /api/devices/:id/uv
+ * Mengatur status lampu UV-C (ON/OFF).
+ * UV-C hanya boleh dinyalakan saat sesi aktif berstatus DRYING.
+ */
+router.post("/:id/uv", requireAdmin, async (req, res) => {
+    const deviceId = req.params.id;
+    const enabled = req.body?.enabled;
+
+    if (typeof enabled !== "boolean") {
+        return res.status(400).json({
+            error: "Parameter enabled harus berupa boolean (true atau false)"
+        });
+    }
+
+    try {
+        const device = await findDevice(deviceId);
+        if (!device) {
+            return res.status(404).json({
+                error: "Perangkat tidak ditemukan"
+            });
+        }
+
+        const snapshot = getDeviceState(deviceId);
+        if (!snapshot) {
+            return res.status(409).json({
+                error: "Perangkat belum mengirimkan telemetri"
+            });
+        }
+
+        if (!checkDeviceFreshness(snapshot)) {
+            return res.status(409).json({
+                error: "Perangkat sedang offline atau telemetri kedaluwarsa"
+            });
+        }
+
+        const systemState = snapshot.state?.system?.trim()?.toUpperCase() || "";
+        const activeSessionId = snapshot.session_id;
+
+        // Validasi: UV-C hanya boleh dinyalakan ketika status perangkat DRYING dan memiliki sesi aktif
+        if (enabled && (systemState !== "DRYING" || !activeSessionId || activeSessionId.length === 0)) {
+            return res.status(409).json({
+                error: "Lampu UV-C hanya dapat dinyalakan saat sesi pengeringan aktif (DRYING)"
+            });
+        }
+
+        const command = await sendUvCommand(
+            deviceId,
+            enabled,
+            activeSessionId || null
+        );
+
+        return res.status(202).json({
+            status: "accepted",
+            message: `Perintah UV-C ${enabled ? "ON" : "OFF"} berhasil dipublikasikan, menunggu konfirmasi perangkat`,
+            command_id: command.command_id,
+            session_id: activeSessionId || null,
+            command_status: command.status
+        });
+    } catch (error) {
+        console.error("Process UV command error:", error.message);
+        return res.status(503).json({
+            error: "Gagal mempublikasikan perintah UV-C ke broker MQTT"
         });
     }
 });

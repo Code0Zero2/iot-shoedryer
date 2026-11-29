@@ -28,8 +28,8 @@ const AMBIENT_HEATER_TEMP = 26.5;
 
 const HYST_ON_OFFSET = 2.0;    // Heater ON when heater_temp <= target - 2.0
 const OVERHEAT_OFFSET = 3.0;   // Overheat when heater_temp >= target + 3.0
-const RH_DRY = 45.0;           // Considered dry when RH <= 45%
-const DRY_HOLD_MS = 3 * 60 * 1000;       // 3 continuous minutes of RH <= 45%
+const RH_DRY = 25.0;           // Considered dry when RH <= 25%
+const DRY_HOLD_MS = 3 * 60 * 1000;       // 3 continuous minutes of RH <= 25%
 const COOLDOWN_MS = 60 * 1000;           // 60 seconds fan cooldown
 const SESSION_MAX_MS = 3 * 60 * 60 * 1000; // 3 hours maximum session timeout
 const UV_MAX_MS = 30 * 60 * 1000;        // 30 minutes UV max timeout
@@ -199,14 +199,14 @@ class VirtualShoeDryer extends EventEmitter {
                 // Suhu ruang sepatu naik perlahan mendekati target - 2°C
                 this.temperature = Math.min(target - 2.0, this.temperature + 0.3);
                 // Kelembapan udara turun bertahap
-                this.humidity = Math.max(38.0, this.humidity - 0.4);
+                this.humidity = Math.max(20.0, this.humidity - 0.4);
             } else {
                 // Pemanas mati: suhu elemen menurun perlahan karena kipas tetap aktif
                 this.heaterTemperature = Math.max(AMBIENT_HEATER_TEMP, this.heaterTemperature - 0.3);
                 this.temperature = Math.max(AMBIENT_TEMP, this.temperature - 0.1);
             }
 
-            // 4. Deteksi Kering (RH <= 45% selama 3 menit berturut-turut)
+            // 4. Deteksi Kering (RH <= 25% selama 3 menit berturut-turut)
             if (this.humidity <= RH_DRY) {
                 if (!this.dryTimerActive) {
                     this.dryTimerActive = true;
@@ -970,8 +970,8 @@ async function runOfflineTests() {
     assert.strictEqual(sim.getActualHeater(), false);
     console.log("  -> PASS: Safety latch mengunci heater bahkan setelah MQTT tersambung kembali.\n");
 
-    // Test 12: Logika Penyelesaian Pengeringan (RH <= 45% selama 3 menit)
-    console.log("[TEST 12] Logika penyelesaian (RH <= 45% selama waktu hold)");
+    // Test 12: Logika Penyelesaian Pengeringan (RH <= 25% selama 3 menit)
+    console.log("[TEST 12] Logika penyelesaian (RH <= 25% selama waktu hold, reset pada RH 26%, & ketercapaian fisika)");
     const simDry = new VirtualShoeDryer({
         deviceId: "shoe-dryer-sim-01",
         dryHoldMs: 100, // Percepat hold time ke 100ms untuk pengujian
@@ -983,21 +983,56 @@ async function runOfflineTests() {
     simDry.temperatureTarget = 45;
     simDry.heaterOn = true;
     simDry.fanOn = true;
-    simDry.humidity = 44.0; // <= 45%
 
-    // Tick pertama: mengaktifkan dry timer
+    // 12a. RH 26% tidak mengaktifkan dry timer
+    simDry.humidity = 26.0;
+    simDry.heaterTemperature = 44.0;
+    simDry.tickPhysics(); // humidity turun ke 25.6 (> 25%)
+    assert.strictEqual(simDry.dryTimerActive, false);
+
+    // 12b. RH 25% mengaktifkan dry timer, lalu RH 26% meresetnya
+    simDry.humidity = 25.0;
+    simDry.heaterTemperature = 45.0; // heater mati sehingga humidity tidak turun di tick ini
     simDry.tickPhysics();
     assert.strictEqual(simDry.dryTimerActive, true);
     assert.strictEqual(simDry.state, "DRYING");
 
-    // Tunggu melewati dryHoldMs
+    simDry.humidity = 26.0;
+    simDry.tickPhysics();
+    assert.strictEqual(simDry.dryTimerActive, false);
+
+    // 12c. RH 24% bertahan melewati dryHoldMs memicu DONE
+    simDry.humidity = 24.0;
+    simDry.tickPhysics();
+    assert.strictEqual(simDry.dryTimerActive, true);
+    assert.strictEqual(simDry.state, "DRYING");
+
     await new Promise((r) => setTimeout(r, 150));
     simDry.tickPhysics();
 
     assert.strictEqual(simDry.state, "DONE");
     assert.strictEqual(simDry.heaterOn, false);
     assert.strictEqual(simDry.fanOn, true); // Masuk fase cooldown
-    console.log("  -> PASS: RH <= 45% menyelesaikan sesi secara otomatis ke state DONE.\n");
+
+    // 12d. Simulasi fisika mampu turun hingga <= 25% (sampai clamp 20%)
+    const simReach = new VirtualShoeDryer({
+        deviceId: "shoe-dryer-sim-01",
+        dryHoldMs: 60000,
+        cooldownMs: 200,
+        sensorTickMs: 20
+    });
+    simReach.isConnected = true;
+    simReach.state = "DRYING";
+    simReach.temperatureTarget = 45;
+    simReach.heaterOn = true;
+    simReach.fanOn = true;
+    for (let i = 0; i < 200; i++) {
+        simReach.heaterTemperature = 42.0; // pastikan heater aktif untuk menguji penurunan RH
+        simReach.tickPhysics();
+    }
+    assert.ok(simReach.humidity <= 25.0, `Expected simulator humidity <= 25.0, got ${simReach.humidity}`);
+    assert.strictEqual(simReach.humidity, 20.0);
+    console.log("  -> PASS: RH <= 25% menyelesaikan sesi secara otomatis, RH 26% mereset timer, dan fisika mencapai clamp 20%.\n");
 
     console.log("===============================================================");
     console.log(" ALL 12 VIRTUAL SHOE DRYER SIMULATOR UNIT TESTS PASSED!");

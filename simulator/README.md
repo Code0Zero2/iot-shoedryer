@@ -24,7 +24,7 @@ Simulator ini **tidak** berkomunikasi dengan atau memengaruhi perangkat fisik (`
    - **DS18B20:** Mengukur suhu elemen pemanas (`heater_temperature`).
    - **DHT11:** Mengukur suhu ruang sepatu (`temperature`) dan kelembapan relatif (`humidity`).
    - **Histeresis Kontrol Suhu:** Pemanas menyala jika suhu <= target - 2°C, dan mati jika suhu >= target.
-   - **Aturan Selesai Pengeringan Sesuai Firmware:** Sesi dinyatakan selesai (`DONE`) hanya bila kelembapan berada pada atau di bawah **45% (RH <= 45%) selama 3 menit berturut-turut** (`DRY_HOLD_MS = 180.000 ms`). Jika kelembapan naik kembali di atas 45%, timer di-reset.
+   - **Aturan Selesai Pengeringan Sesuai Firmware:** Sesi dinyatakan selesai (`DONE`) hanya bila kelembapan berada pada atau di bawah **25% (RH <= 25%) selama 3 menit berturut-turut** (`DRY_HOLD_MS = 180.000 ms`). Jika kelembapan naik kembali di atas 25%, timer di-reset. (Model fisika simulator mencapai batas bawah `20.0%` saat pemanas aktif; pada perangkat keras fisik target `25%` tetap memerlukan validasi sensor DHT11.)
    - **Cooldown Kipas 60 Detik:** Kipas pendingin tetap aktif selama 60 detik pasca sesi selesai atau dihentikan untuk mendinginkan elemen pemanas.
    - **UV-C Sanitizer:** Berjalan selama sesi pengeringan dengan batas durasi maksimum 30 menit.
 

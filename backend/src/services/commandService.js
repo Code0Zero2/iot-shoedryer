@@ -176,6 +176,38 @@ async function sendStopCommand(deviceId, reason = "normal", sessionId = null) {
     return dispatchCommand(command, expiresAt);
 }
 
+async function sendUvCommand(deviceId, enabled, sessionId = null) {
+    if (!deviceId || typeof deviceId !== "string" || !deviceId.trim()) {
+        throw new Error("Invalid device_id.");
+    }
+
+    const cleanDeviceId = deviceId.trim();
+
+    if (typeof enabled !== "boolean") {
+        throw new Error("UV enabled must be a boolean.");
+    }
+
+    const issuedAt = new Date();
+    const expiresAt = new Date(
+        issuedAt.getTime() + COMMAND_EXPIRY_MS
+    );
+
+    const command = {
+        schema_version: 1,
+        command_id: randomUUID(),
+        device_id: cleanDeviceId,
+        type: "set_uv",
+        issued_at: issuedAt.toISOString(),
+        expires_at: expiresAt.toISOString(),
+        session_id: sessionId,
+        data: {
+            enabled: Boolean(enabled)
+        }
+    };
+
+    return dispatchCommand(command, expiresAt);
+}
+
 function getCommandState(commandId) {
     return commandStates.get(commandId) || null;
 }
@@ -216,6 +248,7 @@ module.exports = {
     sendModeCommand,
     sendStartCommand,
     sendStopCommand,
+    sendUvCommand,
     getCommandState,
     updateCommandStatus
 };

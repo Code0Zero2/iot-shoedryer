@@ -5,6 +5,7 @@ const { formatUtcDateTime } = require("./telemetryLogService");
 let dbPool = defaultDb;
 
 const PENDING_EXPIRY_MS = 30 * 1000; // 30 detik
+const DRY_HUMIDITY_LIMIT = 25;       // batas kering normal RH <= 25%
 
 // deviceId -> active session object { id, session_uuid, id_pengguna, device_id, suhu_target, status_akhir, mulai, kelembapan_awal, lastHumidity, lastMeasuredAt, stoppingReason, recoveredFromRestart, sempat_terputus, lastSeen }
 const activeSessions = new Map();
@@ -627,7 +628,7 @@ async function handleDoneTelemetry(telemetry) {
         if (durationSec >= 10800) { // 3 jam batas waktu normal firmware
             statusAkhir = "selesai";
             alasanAkhir = "selesai_normal";
-        } else if (currentHum != null && currentHum <= 45 && !active.recoveredFromRestart) {
+        } else if (currentHum != null && currentHum <= DRY_HUMIDITY_LIMIT && !active.recoveredFromRestart) {
             statusAkhir = "selesai";
             alasanAkhir = "selesai_normal";
         } else if (active.recoveredFromRestart) {

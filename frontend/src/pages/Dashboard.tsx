@@ -433,15 +433,17 @@ export default function Dashboard() {
                 <div className="ctl-label sm:mt-[26px]!">Lampu UV-C</div>
                 <Seg
                   value={live.aktuator.uv ? "nyala" : "mati"}
-                  disabled={true}
+                  disabled={control || (!sesi && !live.aktuator.uv)}
                   options={[
                     { value: "nyala", label: "Menyala" },
                     { value: "mati", label: "Mati" },
                   ]}
-                  onChange={() => {}}
+                  onChange={(v) => runCommand("uv", { enabled: v === "nyala" })}
                 />
                 <p className="note hidden sm:block text-smoke">
-                  Kontrol manual UV-C belum didukung firmware saat ini. Lampu UV-C beroperasi otomatis di bawah kendali keselamatan lokal alat.
+                  {sesi
+                    ? "Lampu UV-C otomatis mati setelah maks. 30 menit atau saat sesi selesai."
+                    : "Lampu UV-C hanya dapat dinyalakan saat sesi pengeringan aktif (DRYING)."}
                 </p>
               </div>
             </div>
